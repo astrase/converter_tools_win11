@@ -1,0 +1,6 @@
+ここにWindows用のffmpeg.exeとffprobe.exeを置いてください。
+https://ffmpeg.org/download.html のWindows buildsから取得できます。
+ダウンロードしたZIPのbinフォルダー内にあります。
+FFmpegはこの配布ZIPには同梱していません。
+DLLが必要なsharedビルドの場合は対応するDLLも配置してください。
+詳しい手順とライセンス上の注意は上のフォルダーのREADME.mdを参照してください。
