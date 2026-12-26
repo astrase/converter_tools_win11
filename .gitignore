@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+dist/
+build/
+*.spec
+settings.json
+tools/ffmpeg.exe
+tools/ffprobe.exe
+*.part
