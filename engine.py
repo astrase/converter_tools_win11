@@ -77,6 +77,12 @@ class Settings:
     video_keep_bitrate: bool = False
     fps: float = 0
     mute: bool = False
+    subtitle_mode: str = '削除'
+    burned_subtitle_mode: str = 'なし'
+    subtitle_x: int = 5
+    subtitle_y: int = 82
+    subtitle_w: int = 90
+    subtitle_h: int = 15
     video_audio: str = 'aac'
     video_audio_kbps: int = 192
     video_audio_keep_bitrate: bool = False
@@ -112,6 +118,8 @@ class Settings:
             'video_audio_kbps': (16, 512), 'audio_kbps': (16, 512),
             'image_width': (0, 32768), 'image_height': (0, 32768),
             'image_quality': (1, 100), 'channels': (0, 2),
+            'subtitle_x': (0, 99), 'subtitle_y': (0, 99),
+            'subtitle_w': (1, 100), 'subtitle_h': (1, 100),
         }
         float_ranges = {'target_size_gb': (0.01, 999.99), 'fps': (0.0, 240.0)}
         choices = {
@@ -122,6 +130,8 @@ class Settings:
             'rate_mode': {'品質', 'ビットレート', '指定サイズ（GB）'},
             'video_audio': {'aac', 'libopus', 'flac', 'pcm_s16le', 'copy'},
             'audio_format': set(AUDIO_FORMATS), 'image_format': set(IMAGE_FORMATS),
+            'subtitle_mode': {'削除', '保持'},
+            'burned_subtitle_mode': {'なし', '補間して消す', '黒帯で隠す'},
             'sample_rate': {0, 8000, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 96000},
         }
         for key, value in data.items():
@@ -173,6 +183,7 @@ class Job:
     hdr: bool = False
     color: dict = field(default_factory=dict)
     audio_codecs: list = field(default_factory=list)
+    subtitle_codecs: list = field(default_factory=list)
     detail: str = ''
     uid: str = field(default_factory=lambda: uuid.uuid4().hex)
 
@@ -334,6 +345,8 @@ def probe_job(path, ffprobe, control=None):
         job.kind = '動画' if videos else '音声'
         job.has_audio = bool(audio)
         job.audio_codecs = [a.get('codec_name', '') for a in audio]
+        job.subtitle_codecs = [x.get('codec_name', '') for x in streams
+                               if x.get('codec_type') == 'subtitle']
         job.video_bps = stream_bitrate(videos[0]) if videos else 0
         job.audio_bps = stream_bitrate(audio[0]) if audio else 0
         job.duration = float(data.get('format', {}).get('duration') or max([float(s.get('duration') or 0) for s in streams], default=0))
@@ -511,11 +524,45 @@ def scale_filter(settings, job):
     return normalize + f'scale={w}:{h},setsar=1'
 
 
+def burned_subtitle_filter(settings, job):
+    """焼き付き字幕を消すフィルタ。範囲は画面に対する%で指定する。"""
+    mode = settings.burned_subtitle_mode
+    if mode == 'なし':
+        return ''
+    x, y = settings.subtitle_x, settings.subtitle_y
+    w, h = settings.subtitle_w, settings.subtitle_h
+    if x + w > 100 or y + h > 100:
+        raise ValueError('焼き付き字幕の範囲が画面からはみ出しています。位置＋サイズが100%以内になるよう調整してください。')
+    if mode == '黒帯で隠す':
+        return (f'drawbox=x=iw*{x}/100:y=ih*{y}/100:w=iw*{w}/100:h=ih*{h}/100'
+                ':color=black:t=fill')
+    if mode == '補間して消す':
+        if not job.width or not job.height:
+            raise ValueError('焼き付き字幕の補間には動画サイズの取得が必要です。')
+        # delogoは枠の外側ピクセルで補間するため、画面端に触れないよう内側へ寄せる
+        px = min(max(1, round(job.width * x / 100)), job.width - 2)
+        py = min(max(1, round(job.height * y / 100)), job.height - 2)
+        pw = min(max(1, round(job.width * w / 100)), job.width - px - 1)
+        ph = min(max(1, round(job.height * h / 100)), job.height - py - 1)
+        return f'delogo=x={px}:y={py}:w={pw}:h={ph}'
+    raise ValueError('焼き付き字幕の消し方が不正です。')
+
+
+def video_filter(settings, job):
+    return ','.join(x for x in (burned_subtitle_filter(settings, job),
+                                scale_filter(settings, job)) if x)
+
+
+# 字幕トラック保持時に使える出力コーデック(形式別)
+SUBTITLE_CODECS = {'mkv': 'copy', 'mp4': 'mov_text', 'mov': 'mov_text', 'webm': 'webvtt'}
+TEXT_SUBTITLE_CODECS = {'subrip', 'srt', 'ass', 'ssa', 'mov_text', 'webvtt', 'text'}
+
+
 def build_command(settings, job, temp, encoder='', pipeline=None):
     ffmpeg = discover_tool('ffmpeg', settings.ffmpeg)
     length = trim_length(job)
     is_audio = job.kind == '音声' or settings.extract_audio
-    pipeline = pipeline or Pipeline(filters=scale_filter(settings, job))
+    pipeline = pipeline or Pipeline(filters=video_filter(settings, job))
     args = [ffmpeg, '-hide_banner', '-loglevel', 'info', '-nostdin', '-n']
     if not is_audio:
         args += list(pipeline.input_args)
@@ -572,6 +619,16 @@ def build_command(settings, job, temp, encoder='', pipeline=None):
             if settings.video_audio not in ('copy', 'flac', 'pcm_s16le'):
                 args += ['-b:a', bitrate_value(job, '音声', settings.video_audio_kbps,
                                               settings.video_audio_keep_bitrate, settings.video_audio)]
+        if settings.subtitle_mode == '保持':
+            codec_s = SUBTITLE_CODECS.get(settings.video_format)
+            if codec_s is None:
+                raise ValueError('この出力形式では字幕トラックを保持できません。MKV/MP4/MOV/WebMを選んでください。')
+            if codec_s != 'copy' and job.subtitle_codecs and not all(
+                    c in TEXT_SUBTITLE_CODECS for c in job.subtitle_codecs):
+                raise ValueError('画像字幕(PGS等)はこの出力形式へ変換できません。MKV出力で保持するか、字幕削除を選んでください。')
+            args += ['-map', '0:s?', '-c:s', codec_s]
+        else:
+            args += ['-sn']
         if settings.codec == 'H.265' and settings.video_format in ('mp4', 'mov'):
             args += ['-tag:v', 'hvc1']
         if settings.video_format in ('mp4', 'mov'):
@@ -700,7 +757,7 @@ def run_ffmpeg(args, length, control, callback, log, cpu):
 
 def prepare_pipeline(settings, job, temp, encoder, caps, control, log):
     validate_video(settings, job, encoder, caps)
-    choices = candidates(settings, job, encoder, caps, scale_filter(settings, job))
+    choices = candidates(settings, job, encoder, caps, video_filter(settings, job))
     for route in choices:
         route.caps = caps
         if route.name == 'CPU':
@@ -714,7 +771,10 @@ def prepare_pipeline(settings, job, temp, encoder, caps, control, log):
             audio_index = trial.index('0:a?') - 1
             end = trial.index('-tag:v') if '-tag:v' in trial else trial.index('-movflags') if '-movflags' in trial else len(trial)
             trial[audio_index:end] = []
-        trial += ['-an', '-frames:v', '8', '-f', 'null', '-']
+        while '0:s?' in trial:
+            i = trial.index('0:s?') - 1
+            del trial[i:i + 4]  # -map 0:s? -c:s <codec>
+        trial += ['-an', '-sn', '-frames:v', '8', '-f', 'null', '-']
         log('[入力別GPU経路試験] ' + subprocess.list2cmdline(trial))
         try:
             result = checked_process(trial, 30, control)

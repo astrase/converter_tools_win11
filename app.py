@@ -349,6 +349,16 @@ class Window(QMainWindow):
         fps.setToolTip('fpsは1秒あたりの表示枚数です。元の値を維持する場合は0。')
         br.setToolTip('kbpsは1秒あたりのデータ量（キロビット）です。大きいほど容量が増える傾向があります。')
         self.field(vf, 'mute', '音声', QCheckBox('音声を削除'))
+        self.field(vf, 'subtitle_mode', '字幕トラック', combo(['削除', '保持']))
+        burned = self.field(vf, 'burned_subtitle_mode', '焼き付き字幕',
+                            combo(['なし', '補間して消す', '黒帯で隠す']))
+        burned.setToolTip('映像に埋め込まれた字幕を指定範囲で消します。補間は周囲の映像で埋めるため跡が残る場合があります。')
+        for key, label in (('subtitle_x', '字幕範囲 左位置（%）'),
+                           ('subtitle_y', '字幕範囲 上位置（%）'),
+                           ('subtitle_w', '字幕範囲 幅（%）'),
+                           ('subtitle_h', '字幕範囲 高さ（%）')):
+            w = self.field(vf, key, label, spin(100, 0))
+            w.setToolTip('画面サイズに対する割合です。位置＋サイズが100%以内になるよう調整してください。')
         self.field(vf, 'video_audio', '音声（全トラック）', combo(['aac']))
         vabr = self.field(vf, 'video_audio_kbps', '動画の音声ビットレート（kbps）', spin(512, 192))
         vabr.setMinimum(16)

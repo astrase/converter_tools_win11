@@ -87,7 +87,9 @@ def candidates(settings, job, encoder, caps, cpu_filter):
     # quietly satisfy this route, unlike -hwaccel alone.
     eligible = job.video_codec in ('h264', 'hevc', 'av1', 'vp9') and job.bit_depth in (8, 10)
     ordinary = job.sar in ('1:1', '0:1', 'N/A', '') and not job.rotation and job.width % 2 == job.height % 2 == 0
-    if eligible and ordinary and encoder.endswith('_amf') and 'amf' in accelerators:
+    # 焼き付き字幕消去(delogo/drawbox)はCPUフィルタのため、GPUフレーム直行経路では使えない
+    burned = getattr(settings, 'burned_subtitle_mode', 'なし') != 'なし'
+    if eligible and ordinary and not burned and encoder.endswith('_amf') and 'amf' in accelerators:
         if cpu_filter and 'vpp_amf' in caps.get('filters', []) and job.bit_depth == 8:
             w, h = desired_size(settings, job)
             routes.append(Pipeline('AMF + GPUサイズ変更', ('-hwaccel', 'amf', '-hwaccel_output_format', 'amf'), f'vpp_amf=w={w}:h={h}:format=nv12', True, 'デコード/サイズ変更/圧縮: AMF GPU'))
