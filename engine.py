@@ -9,7 +9,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -33,13 +32,68 @@ VIDEO_AUDIO = {'mp4': ['aac'], 'mov': ['aac', 'pcm_s16le'],
 AUDIO_FORMATS = {'mp3': 'libmp3lame', 'wav': 'pcm_s16le', 'flac': 'flac', 'm4a': 'aac', 'aac': 'aac', 'opus': 'libopus'}
 IMAGE_FORMATS = ['png', 'jpg', 'webp', 'bmp', 'tiff']
 
+# Resource caps: untrusted media/settings must not drive unbounded scans,
+# subprocess output, logs, or image allocations.
+MAX_SCAN_FILES = 5000
+MAX_SCAN_VISITED = 50000
+MEDIA_EXTENSIONS = frozenset({
+    '.mp4', '.mkv', '.mov', '.webm', '.avi', '.wmv', '.flv', '.m4v', '.mpg',
+    '.mpeg', '.ts', '.m2ts', '.mts', '.3gp', '.3g2', '.ogv', '.vob', '.asf',
+    '.rm', '.rmvb', '.f4v', '.divx', '.mxf', '.dv',
+    '.mp3', '.wav', '.wave', '.flac', '.m4a', '.m4b', '.aac', '.opus', '.ogg',
+    '.oga', '.wma', '.aif', '.aiff', '.mka', '.weba', '.amr', '.ac3', '.dts',
+    '.ape', '.wv',
+    '.png', '.jpg', '.jpeg', '.jfif', '.webp', '.bmp', '.tiff', '.tif', '.gif',
+    '.avif', '.heic', '.heif', '.jxl', '.ico', '.ppm', '.pgm', '.pbm', '.pnm',
+    '.tga', '.dds',
+})
+MAX_IMAGE_PIXELS = 100_000_000
+MAX_IMAGE_FRAMES = 500
+MAX_PROBE_STDOUT = 16 * 1024 * 1024
+MAX_CAPTURED_STDOUT = 4 * 1024 * 1024
+MAX_CAPTURED_STDERR = 1024 * 1024
+MAX_FFMPEG_LOG = 512 * 1024
+MAX_ERROR_DETAIL = 4000
+
 
 def subprocess_options():
     return {'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {}
 
 
+def is_unc_path(value):
+    """True for \\\\server\\share or //server/share (incl. \\\\?\\ and \\\\.\\)."""
+    return isinstance(value, str) and value.replace('/', '\\').startswith('\\\\')
+
+
+def _is_absolute_path(value):
+    if not value or '\x00' in value or is_unc_path(value) or value.startswith('\\'):
+        return False  # UNC and drive-relative/rooted Windows paths are rejected
+    if re.match(r'^[A-Za-z]:[\\/]', value):
+        return True
+    return Path(value).is_absolute()
+
+
+def valid_tool_override(name, value):
+    """String-level check (no filesystem access, so a UNC path in a planted
+    settings.json never triggers an SMB lookup): an override must be an
+    absolute, non-UNC path to a file literally named ffmpeg(.exe) or
+    ffprobe(.exe), matching the requested tool."""
+    if name not in ('ffmpeg', 'ffprobe') or not isinstance(value, str) or not value:
+        return False
+    expanded = os.path.expanduser(value)
+    basename = re.split(r'[\\/]', expanded)[-1].lower()
+    return _is_absolute_path(expanded) and basename in (name, name + '.exe')
+
+
 def discover_tool(name, override=''):
+    if name not in ('ffmpeg', 'ffprobe'):
+        raise ValueError(f'不明なツールです: {name}')
     if override:
+        if not valid_tool_override(name, override):
+            raise ValueError(
+                f'{name}の指定が不正です。絶対パスで{name}（.exe）ファイル自体を'
+                f'指定してください（相対パス・UNCパス・別名ファイルは不可）: '
+                f'{str(override)[:200]}')
         p = Path(override).expanduser()
         if not p.is_file():
             raise ValueError(f'{name}が見つかりません: {p}')
@@ -47,11 +101,126 @@ def discover_tool(name, override=''):
     for folder in (ROOT / 'tools', ROOT):
         p = folder / (name + ('.exe' if os.name == 'nt' else ''))
         if p.is_file():
-            return str(p)
+            return str(p.resolve())
     p = shutil.which(name)
-    if not p:
+    if not p or not valid_tool_override(name, p):
         raise ValueError(f'{name}が未設定です。toolsフォルダーへ配置するか、設定で実行ファイルを指定してください。')
-    return p
+    return str(Path(p).resolve())
+
+
+def _tail_text(data, limit=MAX_ERROR_DETAIL):
+    text = data.decode('utf-8', 'replace') if isinstance(data, (bytes, bytearray)) else str(data)
+    return text if len(text) <= limit else '…(省略)…\n' + text[-limit:]
+
+
+def _drain(stream, cap, keep_tail, out):
+    """Read a pipe to EOF keeping at most cap bytes (head or tail), so a
+    chatty/hostile child cannot exhaust memory or fill a temp file."""
+    buf, total = bytearray(), 0
+    try:
+        while True:
+            chunk = stream.read1(65536) if hasattr(stream, 'read1') else stream.read(65536)
+            if not chunk:
+                break
+            if isinstance(chunk, str):
+                chunk = chunk.encode('utf-8', 'replace')
+            total += len(chunk)
+            if keep_tail:
+                buf += chunk
+                if len(buf) > cap:
+                    del buf[:len(buf) - cap]
+            elif len(buf) < cap:
+                buf += chunk[:cap - len(buf)]
+    except (OSError, ValueError):
+        pass
+    out.append((bytes(buf), total))
+
+
+def _run_capped(proc, timeout, control=None,
+                stdout_cap=MAX_CAPTURED_STDOUT, stderr_cap=MAX_CAPTURED_STDERR):
+    """communicate() with bounded capture; returns ((stdout,total),(stderr,total)).
+
+    Raises subprocess.TimeoutExpired (child killed) or Cancelled via control.
+    """
+    captured = [[], []]
+    threads = [threading.Thread(target=_drain, args=(stream, cap, tail, captured[i]),
+                                 daemon=True)
+               for i, (stream, cap, tail) in enumerate(
+                   ((proc.stdout, stdout_cap, False), (proc.stderr, stderr_cap, True)))
+               if stream is not None]
+    for thread in threads:
+        thread.start()
+    deadline = time.monotonic() + timeout if timeout else None
+    try:
+        while proc.poll() is None:
+            if control:
+                control.checkpoint()
+            if deadline is not None and time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(proc.args, timeout)
+            time.sleep(.02)
+        proc.wait()
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        raise
+    finally:
+        for thread in threads:
+            thread.join(timeout=5)
+    return (captured[0][0] if captured[0] else (b'', 0),
+            captured[1][0] if captured[1] else (b'', 0))
+
+
+def iter_scan_files(paths, should_stop=lambda: False, on_limit=None,
+                    max_files=MAX_SCAN_FILES, max_visited=MAX_SCAN_VISITED):
+    """Yield resolved media files to probe, bounded in count and traversal.
+
+    Files chosen explicitly are always yielded; files found by expanding a
+    folder are limited to known media extensions so adding a huge tree does
+    not probe (and log an error for) every file in it.
+    """
+    seen, yielded, visited = set(), 0, 0
+    for raw in paths:
+        root = Path(raw)
+        try:
+            is_dir = root.is_dir()
+        except OSError:
+            continue
+        iterator = iter(root.rglob('*') if is_dir else [root])
+        while True:
+            if should_stop():
+                return
+            try:
+                item = next(iterator)
+            except StopIteration:
+                break
+            except OSError:
+                continue
+            visited += 1
+            if visited > max_visited:
+                if on_limit:
+                    on_limit()
+                return
+            try:
+                if not item.is_file():
+                    continue
+                if is_dir and item.suffix.lower() not in MEDIA_EXTENSIONS:
+                    continue
+                resolved = str(item.resolve())
+            except OSError:
+                continue
+            if resolved.casefold() in seen:
+                continue
+            if yielded >= max_files:
+                if on_limit:
+                    on_limit()
+                return
+            seen.add(resolved.casefold())
+            yielded += 1
+            yield resolved
 
 
 @dataclass
@@ -154,8 +323,14 @@ class Settings:
             elif key == 'background':
                 if isinstance(value, str) and re.fullmatch(r'#[0-9a-fA-F]{6}', value):
                     values[key] = value
-            elif isinstance(value, str):  # output_dir / ffmpeg / ffprobe paths
-                values[key] = value
+            elif key in ('ffmpeg', 'ffprobe'):
+                # A planted settings.json must not point the auto-run
+                # capability check at an arbitrary/UNC executable.
+                if isinstance(value, str) and (not value or valid_tool_override(key, value)):
+                    values[key] = value
+            elif key == 'output_dir':
+                if isinstance(value, str) and '\x00' not in value and not is_unc_path(value):
+                    values[key] = value
         return cls(**values)
 
 
@@ -318,24 +493,38 @@ def bitrate_value(job, media, manual_kbps, keep, codec=''):
 
 
 def probe_job(path, ffprobe, control=None):
-    job = Job(str(Path(path).resolve()))
+    resolved = Path(path).resolve()
+    job = Job(str(resolved))
     try:
-        with Image.open(path) as im:
+        with Image.open(resolved) as im:
             job.kind = '画像'
-            job.width, job.height = ImageOps.exif_transpose(im).size
+            job.width, job.height = im.size
+            try:
+                if im.getexif().get(274) in (5, 6, 7, 8):  # EXIF orientation swaps axes
+                    job.width, job.height = job.height, job.width
+            except Exception:
+                pass
             return job
     except (OSError, ValueError):
         pass
-    args = [ffprobe, '-v', 'error', '-show_format', '-show_streams', '-of', 'json', str(path)]
+    if not ffprobe:
+        raise ValueError('ffprobeが未設定のため動画・音声情報を取得できません。ツール設定を確認してください。')
+    # -protocol_whitelist file: an HLS/concat playlist input must not make
+    # ffprobe fetch http(s) segments or other protocol references.
+    args = [ffprobe, '-v', 'error', '-protocol_whitelist', 'file',
+            '-show_format', '-show_streams', '-of', 'json', str(resolved)]
     proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **subprocess_options())
     if control:
         control.set_process(proc)
     try:
-        stdout, stderr = proc.communicate(timeout=20)
+        (stdout, stdout_total), (stderr, _stderr_total) = _run_capped(
+            proc, 20, control, stdout_cap=MAX_PROBE_STDOUT)
         if control:
             control.checkpoint()
         if proc.returncode:
-            raise ValueError('メディア情報を取得できません: ' + stderr.decode('utf-8', 'replace'))
+            raise ValueError('メディア情報を取得できません: ' + _tail_text(stderr))
+        if stdout_total > len(stdout):
+            raise ValueError('メディア情報が大きすぎます。')
         data = json.loads(stdout)
         streams = data.get('streams', [])
         videos = [s for s in streams if s.get('codec_type') == 'video' and not s.get('disposition', {}).get('attached_pic')]
@@ -373,8 +562,6 @@ def probe_job(path, ffprobe, control=None):
                 job.width, job.height = job.height, job.width
         return job
     except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.communicate()
         raise ValueError('情報取得が20秒でタイムアウトしました。')
     finally:
         if control:
@@ -405,26 +592,22 @@ def checked_process(args, timeout, control):
     """Bounded, cancellable child; always reap it before returning."""
     proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **subprocess_options())
     control.set_process(proc)
-    deadline = time.monotonic() + timeout
     try:
-        while True:
-            control.checkpoint()
-            try:
-                stdout, stderr = proc.communicate(timeout=min(.1, max(.001, deadline - time.monotonic())))
-                control.checkpoint()
-                return subprocess.CompletedProcess(args, proc.returncode, stdout, stderr)
-            except subprocess.TimeoutExpired:
-                if time.monotonic() >= deadline:
-                    raise subprocess.TimeoutExpired(args, timeout)
+        (stdout, _), (stderr, _) = _run_capped(proc, timeout, control)
+        control.checkpoint()
+        return subprocess.CompletedProcess(args, proc.returncode, stdout, stderr)
     finally:
         if proc.poll() is None:
             proc.kill()
-        proc.communicate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
         control.set_process(None)
 
 
 def gpu_failure_reason(encoder, detail):
-    detail = detail.strip() or 'FFmpegが理由を出力しませんでした。'
+    detail = _tail_text(detail.strip()) or 'FFmpegが理由を出力しませんでした。'
     if encoder.endswith('_amf'):
         lower = detail.lower()
         if 'amfrt' in lower or 'amf runtime' in lower:
@@ -463,7 +646,7 @@ def check_capabilities(ffmpeg, callback=lambda *a: None, stop=None, control=None
         try:
             trial = checked_process(args, timeout, control)
             if trial.returncode:
-                detail = trial.stderr.decode('utf-8', 'replace')
+                detail = _tail_text(trial.stderr)
                 reasons[encoder] = gpu_failure_reason(encoder, detail) if gpu else detail or '試験エンコードに失敗'
             else:
                 available[encoder] = pair
@@ -566,7 +749,10 @@ def build_command(settings, job, temp, encoder='', pipeline=None):
     args = [ffmpeg, '-hide_banner', '-loglevel', 'info', '-nostdin', '-n']
     if not is_audio:
         args += list(pipeline.input_args)
-    args += ['-i', job.path]
+    # Only the local file the user picked may be opened: playlist/concat
+    # inputs must not pull http(s) or other protocol references. (No filter
+    # here reads external files; subtitles are embedded streams only.)
+    args += ['-protocol_whitelist', 'file', '-i', str(Path(job.path).resolve())]
     if job.start:
         args += ['-ss', str(job.start)]  # output seeking: decode for accurate cuts
     if job.end:
@@ -633,15 +819,23 @@ def build_command(settings, job, temp, encoder='', pipeline=None):
             args += ['-tag:v', 'hvc1']
         if settings.video_format in ('mp4', 'mov'):
             args += ['-movflags', '+faststart']
-    return args + ['-progress', 'pipe:1', '-nostats', str(temp)]
+    return args + ['-progress', 'pipe:1', '-nostats', str(Path(temp).resolve())]
 
 
 def unique_output(job, settings):
     ext = settings.image_format if job.kind == '画像' else settings.audio_format if job.kind == '音声' or settings.extract_audio else settings.video_format
-    folder = Path(job.path).parent if settings.same_folder else Path(settings.output_dir or (Path(job.path).parent / 'converted'))
+    if settings.output_dir and is_unc_path(settings.output_dir):
+        raise ValueError('出力先にUNCパスは指定できません。ローカルフォルダーを選んでください。')
+    source = Path(job.path).resolve()
+    if settings.same_folder:
+        folder = source.parent
+    elif settings.output_dir:
+        folder = Path(settings.output_dir).expanduser()
+    else:
+        folder = source.parent / 'converted'
+    folder = folder.resolve()  # never hand a relative path to a subprocess
     folder.mkdir(parents=True, exist_ok=True)
-    base = folder / (Path(job.path).stem + '_converted.' + ext)
-    return base
+    return folder / (source.stem + '_converted.' + ext)
 
 
 def publish_file(temp, base):
@@ -669,38 +863,66 @@ def publish_file(temp, base):
 def convert_image(job, settings, temp, control):
     control.checkpoint()
     fmt = settings.image_format
+    if settings.image_width < 0 or settings.image_height < 0:
+        raise ValueError('画像の出力サイズが不正です。')
     frames, durations = [], []
-    with Image.open(job.path) as source:
+    with Image.open(Path(job.path).resolve()) as source:
         count = getattr(source, 'n_frames', 1)
         animated = bool(getattr(source, 'is_animated', False)) and source.format != 'TIFF'
         if count > 1 and fmt not in ('png', 'webp', 'tiff'):
             raise ValueError('アニメーション・複数ページ画像はPNG / WebP / TIFFのみ対応します。最初のフレームだけを保存しません。')
         if count > 1 and not animated and fmt != 'tiff':
             raise ValueError('複数ページ画像の出力はTIFFのみ対応します。')
-        if count > 500 or source.width * source.height * count > 100_000_000:
+        if count > MAX_IMAGE_FRAMES:
             raise ValueError('画像の総画素数またはフレーム数が上限を超えています（1億画素 / 500フレーム）。')
         loop = source.info.get('loop', 1)
         poster = bool(source.info.get('default_image', False))
+        # Actual per-frame sizes are accumulated as frames are reached: a
+        # small first frame must not vouch for huge later frames, and the
+        # requested output size (up to 32768x32768 in the GUI) is capped by
+        # the same total-pixel budget before any resize allocates it.
+        input_pixels = output_pixels = 0
         for index in range(count):
             control.checkpoint()
             source.seek(index)
             if poster and index == 0 and fmt == 'webp':
                 continue  # APNG poster is not part of the timed animation.
-            im = ImageOps.exif_transpose(source).convert('RGBA')
+            input_pixels += source.width * source.height
+            if input_pixels > MAX_IMAGE_PIXELS:
+                raise ValueError('画像の総画素数またはフレーム数が上限を超えています（1億画素 / 500フレーム）。')
+            try:
+                orientation = source.getexif().get(274)
+            except Exception:
+                orientation = None
+            src_w, src_h = ((source.height, source.width) if orientation in (5, 6, 7, 8)
+                            else (source.width, source.height))
             w, h = settings.image_width, settings.image_height
             if w or h:
                 if settings.image_aspect:
-                    factor = min(w / im.width if w else float('inf'), h / im.height if h else float('inf'))
-                    size = (max(1, round(im.width * factor)), max(1, round(im.height * factor)))
+                    factor = min(w / src_w if w else float('inf'), h / src_h if h else float('inf'))
+                    size = (max(1, round(src_w * factor)), max(1, round(src_h * factor)))
                 else:
-                    size = (w or im.width, h or im.height)
+                    size = (w or src_w, h or src_h)
+            else:
+                size = (src_w, src_h)
+            output_pixels += size[0] * size[1]
+            if output_pixels > MAX_IMAGE_PIXELS:
+                raise ValueError('出力画像の総画素数が上限（1億画素）を超えています。出力サイズを小さくしてください。')
+            im = ImageOps.exif_transpose(source)
+            if im.mode in ('P', 'PA'):
+                im = im.convert('RGBA')  # palette resize would corrupt colours
+            if size != im.size:
                 im = im.resize(size, Image.Resampling.LANCZOS)
+            if im.mode != 'RGBA':
+                im = im.convert('RGBA')
             if fmt in ('jpg', 'bmp'):
                 bg = Image.new('RGB', im.size, ImageColor.getrgb(settings.background))
                 bg.paste(im, mask=im.getchannel('A'))
                 im = bg
             frames.append(im)
             durations.append(source.info.get('duration', 100))
+    if not frames:
+        raise ValueError('画像フレームを取得できませんでした。')
     control.checkpoint()
     options = {'quality': settings.image_quality} if fmt in ('jpg', 'webp') else {}
     if fmt == 'tiff':
@@ -717,42 +939,51 @@ def convert_image(job, settings, temp, control):
 
 def run_ffmpeg(args, length, control, callback, log, cpu):
     log('実行: ' + subprocess.list2cmdline(args))
-    with tempfile.TemporaryFile() as error_file:
-        proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=error_file, text=True,
-                                encoding='utf-8', errors='replace', **subprocess_options())
-        control.set_process(proc, can_suspend=cpu)
-        data = {}
-        try:
-            for line in proc.stdout:
-                control.checkpoint()
-                key, _, value = line.strip().partition('=')
-                data[key] = value
-                if key == 'progress':
-                    try:
-                        seconds = int(data.get('out_time_us', 0)) / 1_000_000
-                        speed = float(data.get('speed', '0').rstrip('x'))
-                    except ValueError:
-                        seconds, speed = 0, 0
-                    percent = min(99, max(0, int(100 * seconds / length))) if length > 0 else 0
-                    remaining = max(0, (length - seconds) / speed) if length > 0 and speed > 0 else None
-                    callback(percent, f'{speed:.2f}倍速 / 残り約{remaining:.0f}秒' if remaining is not None else '処理中（残り時間不明）')
-            code = proc.wait()
-            error_file.seek(0)
-            runtime_log = error_file.read().decode('utf-8', 'replace')
-            log('[実変換 FFmpeg実行ログ]\n' + runtime_log)
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            encoding='utf-8', errors='replace', **subprocess_options())
+    control.set_process(proc, can_suspend=cpu)
+    # Drain stderr in a thread keeping only a bounded tail: a spammy input
+    # must not fill a temp file / the log without limit.
+    captured = []
+    drain = threading.Thread(target=_drain, args=(proc.stderr, MAX_FFMPEG_LOG, True, captured),
+                             daemon=True)
+    drain.start()
+    data = {}
+    try:
+        for line in iter(lambda: proc.stdout.readline(65536), ''):
             control.checkpoint()
-            if code:
-                error_file.seek(0)
-                detail = error_file.read().decode('utf-8', 'replace')
-                log('[実変換 FFmpegエラー全文]\n' + detail)
-                raise RuntimeError(detail or f'FFmpeg終了コード: {code}')
-        finally:
-            if proc.poll() is None:
-                control.resume()
-                proc.kill()
+            key, _, value = line.strip().partition('=')
+            data[key] = value
+            if key == 'progress':
+                try:
+                    seconds = int(data.get('out_time_us', 0)) / 1_000_000
+                    speed = float(data.get('speed', '0').rstrip('x'))
+                except ValueError:
+                    seconds, speed = 0, 0
+                percent = min(99, max(0, int(100 * seconds / length))) if length > 0 else 0
+                remaining = max(0, (length - seconds) / speed) if length > 0 and speed > 0 else None
+                callback(percent, f'{speed:.2f}倍速 / 残り約{remaining:.0f}秒' if remaining is not None else '処理中（残り時間不明）')
+        code = proc.wait()
+        drain.join(timeout=5)
+        runtime_log, log_total = captured[0] if captured else (b'', 0)
+        runtime_log = runtime_log.decode('utf-8', 'replace')
+        if log_total > MAX_FFMPEG_LOG:
+            runtime_log = f'…(FFmpegログの先頭{log_total - MAX_FFMPEG_LOG}バイトを省略)…\n' + runtime_log
+        log('[実変換 FFmpeg実行ログ]\n' + runtime_log)
+        control.checkpoint()
+        if code:
+            raise RuntimeError(_tail_text(runtime_log) or f'FFmpeg終了コード: {code}')
+    finally:
+        if proc.poll() is None:
+            control.resume()
+            proc.kill()
+            try:
                 proc.wait(timeout=5)
-            proc.stdout.close()
-            control.set_process(None)
+            except subprocess.TimeoutExpired:
+                pass
+        drain.join(timeout=5)
+        proc.stdout.close()
+        control.set_process(None)
 
 
 def prepare_pipeline(settings, job, temp, encoder, caps, control, log):

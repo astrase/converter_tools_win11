@@ -1,6 +1,7 @@
 from __future__ import annotations
 from dataclasses import asdict
 import copy
+import html
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,7 @@ from engine import (
     Settings, Job, Control, Cancelled, discover_tool, probe_job, check_capabilities,
     convert_job, VIDEO_FORMATS, VIDEO_AUDIO, VIDEO_CODECS, AUDIO_FORMATS,
     IMAGE_FORMATS, encoder_candidates, select_encoder, trim_length, ROOT,
+    iter_scan_files, is_unc_path, MAX_SCAN_FILES, MAX_IMAGE_PIXELS,
 )
 
 
@@ -35,18 +37,12 @@ class ScanThread(QThread):
         self.paths, self.ffprobe = paths, ffprobe
         self.control = Control()
     def run(self):
-        def expand():
-            seen = set()
-            for raw in self.paths:
-                root = Path(raw)
-                files = root.rglob('*') if root.is_dir() else [root]
-                for item in files:
-                    if self.isInterruptionRequested():
-                        return
-                    if item.is_file() and str(item.resolve()).casefold() not in seen:
-                        seen.add(str(item.resolve()).casefold())
-                        yield str(item.resolve())
-        for path in expand():
+        # Bounded expansion: folder scans are capped and limited to media
+        # extensions (explicitly chosen files are always probed).
+        def on_limit():
+            self.error.emit('フォルダー調査',
+                            f'調査上限（{MAX_SCAN_FILES}ファイル）に達したため、残りは追加していません。')
+        for path in iter_scan_files(self.paths, self.isInterruptionRequested, on_limit):
             if self.isInterruptionRequested():
                 break
             try:
@@ -398,7 +394,7 @@ class Window(QMainWindow):
         bgl.addWidget(self.bg)
         self.button('色を選ぶ', self.choose_color, bgl)
         inf.addRow('JPEG / BMPの透過背景色', bgrow)
-        note = QLabel('EXIFの回転情報を適用します。\nアニメーションはPNG(APNG) / WebPで保持、\nTIFFでは全フレームをページとして保存します。\nJPEG / BMPへのアニメーション変換は非対応。\n複数ページTIFFはTIFFへの変換のみ対応。\n上限: 500フレーム・合計1億画素。')
+        note = QLabel('EXIFの回転情報を適用します。\nアニメーションはPNG(APNG) / WebPで保持、\nTIFFでは全フレームをページとして保存します。\nJPEG / BMPへのアニメーション変換は非対応。\n複数ページTIFFはTIFFへの変換のみ対応。\n上限: 500フレーム・入力/出力とも合計1億画素。')
         note.setWordWrap(True)
         inf.addRow(note)
         self.tabs.addTab(scroll(i), '画像')
@@ -409,7 +405,7 @@ class Window(QMainWindow):
             rl = QHBoxLayout(r)
             rl.setContentsMargins(0, 0, 0, 0)
             entry = QLineEdit()
-            entry.setPlaceholderText('空欄＝toolsフォルダー・PATHから自動検出')
+            entry.setPlaceholderText(f'空欄＝自動検出。指定する場合は絶対パスの{name}.exe')
             self.widgets[name] = entry
             rl.addWidget(entry)
             self.button('参照', lambda checked=False, n=name: self.choose_tool(n), rl)
@@ -474,6 +470,10 @@ class Window(QMainWindow):
         for key in ('video_keep_bitrate', 'video_audio_keep_bitrate', 'audio_keep_bitrate'):
             self.widgets[key].toggled.connect(self.update_options)
         preset.currentTextChanged.connect(self.preset_changed)
+        # Filenames, paths and error strings reach several labels; never let
+        # Qt interpret them as rich text (AutoText HTML injection).
+        for label in self.findChildren(QLabel):
+            label.setTextFormat(Qt.TextFormat.PlainText)
         self.set_running(False)
         self.set_trim_enabled(False)
         self.setStyleSheet('''
@@ -534,9 +534,31 @@ class Window(QMainWindow):
         self.checked_ffmpeg = ''
         self.cap_label.setText('ツール設定変更後は「機能確認」を実行してください')
 
+    def show_message(self, icon, title, text,
+                     buttons=QMessageBox.StandardButton.Ok, default=None):
+        """QMessageBox with PlainText: error text may contain filenames/paths."""
+        box = QMessageBox(self)
+        box.setIcon(icon)
+        box.setWindowTitle(title)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(text)
+        box.setStandardButtons(buttons)
+        if default is not None:
+            box.setDefaultButton(default)
+        return box.exec()
+
     def append_log(self, text):
+        if len(text) > 100_000:  # keep the tail; errors live at the end
+            text = '…(ログ省略)…\n' + text[-100_000:]
         self.log_view.appendPlainText(text)
         try:
+            if self.log_path.is_file() and self.log_path.stat().st_size > 10 * 1024 * 1024:
+                with self.log_path.open('rb+') as f:
+                    f.seek(-1024 * 1024, os.SEEK_END)
+                    tail = f.read().split(b'\n', 1)[-1]
+                    f.seek(0)
+                    f.write(tail)
+                    f.truncate()
             with self.log_path.open('a', encoding='utf-8') as f:
                 f.write(text + '\n')
         except OSError:
@@ -634,8 +656,11 @@ class Window(QMainWindow):
             return
         try:
             ffprobe = discover_tool('ffprobe', self.widgets['ffprobe'].text().strip())
-        except ValueError:
-            ffprobe = self.widgets['ffprobe'].text().strip() or 'ffprobe'
+        except ValueError as exc:
+            # No bare 'ffprobe' PATH/cwd fallback: images can still be added,
+            # video/audio probing reports the missing tool per file.
+            ffprobe = ''
+            self.append_log(str(exc) + '（画像のみ追加できます）')
         self.scan = ScanThread(selected, ffprobe)
         self.scan.result.connect(self.add_job)
         self.scan.error.connect(self.scan_error)
@@ -674,7 +699,9 @@ class Window(QMainWindow):
         values = [Path(job.path).name, job.kind, ' / '.join(x for x in (duration, size) if x), trim, job.status, f'{job.progress}% ' + job.detail]
         for c, text in enumerate(values):
             self.table.item(row, c).setText(text)
-            self.table.item(row, c).setToolTip(job.path if c == 0 else job.error or job.detail or job.output)
+            # Tooltips render rich text; escape untrusted path/error strings.
+            self.table.item(row, c).setToolTip(
+                html.escape(job.path if c == 0 else job.error or job.detail or job.output))
         self.table.resizeRowToContents(row)
 
     def choose_folder(self):
@@ -779,6 +806,10 @@ class Window(QMainWindow):
                 from PIL import Image, ImageOps
                 from PIL.ImageQt import ImageQt
                 with Image.open(job.path) as im:
+                    if im.width * im.height > MAX_IMAGE_PIXELS:
+                        raise ValueError('画像が大きすぎます')
+                    im.draft('RGB', (600, 220))  # JPEG: decode at reduced size
+                    im.thumbnail((600, 220))  # shrink before any full-size convert
                     im = ImageOps.exif_transpose(im).convert('RGBA')
                     im.thumbnail((600, 220))
                     self.image.setPixmap(QPixmap.fromImage(ImageQt(im)))
@@ -975,7 +1006,11 @@ class Window(QMainWindow):
             return
         jobs = [j for j in self.jobs if (j.status == '失敗' if failed_only else j.status != '完了')]
         if not jobs:
-            QMessageBox.information(self, '変換', '変換するファイルを追加してください。完了したファイルはスキップします。')
+            self.show_message(QMessageBox.Icon.Information, '変換', '変換するファイルを追加してください。完了したファイルはスキップします。')
+            return
+        if not self.same_folder.isChecked() and is_unc_path(self.output_dir.text().strip()):
+            self.show_message(QMessageBox.Icon.Warning, '出力先',
+                              '出力先にUNCパスは指定できません。ローカルフォルダーを選んでください。')
             return
         settings = self.read_settings()
         try:
@@ -997,7 +1032,7 @@ class Window(QMainWindow):
                             if job.has_audio and not settings.mute and settings.video_audio in ('copy', 'flac', 'pcm_s16le'):
                                 raise ValueError('指定サイズモードでは音声コピー・FLAC・PCMを使えません。AAC/Opusなどの圧縮音声を選ぶか、「音声を削除」を有効にしてください。')
         except Exception as exc:
-            QMessageBox.warning(self, '設定を確認してください', str(exc))
+            self.show_message(QMessageBox.Icon.Warning, '設定を確認してください', str(exc))
             return
         self.save_settings()
         self.player.pause()
@@ -1050,6 +1085,7 @@ class Window(QMainWindow):
             return
         box = QMessageBox(self)
         box.setWindowTitle('GPU変換に失敗しました')
+        box.setTextFormat(Qt.TextFormat.PlainText)  # detail holds filename/error
         box.setText('このファイルをCPUで最初から再試行しますか？')
         box.setDetailedText(request['detail'])
         box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
@@ -1076,7 +1112,7 @@ class Window(QMainWindow):
                 self.pause_btn.setText('現在を再開')
                 self.status_label.setText('現在の変換を一時停止中（処理位置を維持）')
         except Exception as exc:
-            QMessageBox.warning(self, '一時停止', str(exc))
+            self.show_message(QMessageBox.Icon.Warning, '一時停止', str(exc))
 
     def pause_queue(self):
         if not self.batch:
@@ -1106,7 +1142,7 @@ class Window(QMainWindow):
         if path and Path(path).is_dir():
             QDesktopServices.openUrl(QUrl.fromLocalFile(path))
         else:
-            QMessageBox.information(self, '出力先', '出力フォルダーはまだ作成されていません。')
+            self.show_message(QMessageBox.Icon.Information, '出力先', '出力フォルダーはまだ作成されていません。')
 
     def export_log(self):
         path, _ = QFileDialog.getSaveFileName(self, 'ログを保存', 'conversion.log', 'ログ (*.log)')
@@ -1115,17 +1151,18 @@ class Window(QMainWindow):
                 import shutil
                 shutil.copyfile(self.log_path, path)
             except OSError as exc:
-                QMessageBox.warning(self, 'ログ保存', str(exc))
+                self.show_message(QMessageBox.Icon.Warning, 'ログ保存', str(exc))
 
     def help(self):
         path = ROOT / 'README.md'
         if path.exists():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
         else:
-            QMessageBox.information(self, '使い方', '追加 → 設定 → 必要ならトリミング → 変換開始。\nCPU変換は現在処理の一時停止に対応。GPU・画像はキュー停止を使ってください。')
+            self.show_message(QMessageBox.Icon.Information, '使い方', '追加 → 設定 → 必要ならトリミング → 変換開始。\nCPU変換は現在処理の一時停止に対応。GPU・画像はキュー停止を使ってください。')
 
     def closeEvent(self, event):
         if self.busy():
+            # Static text only (no filename/error), so no rich-text injection.
             answer = QMessageBox.question(self, '処理中です', '処理を中止して終了しますか？',
                                           QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                           QMessageBox.StandardButton.No)
@@ -1144,7 +1181,7 @@ class Window(QMainWindow):
                 self.cap_thread.control.cancel(True)
             for t in (self.batch, self.scan, self.cap_thread):
                 if t and t.isRunning() and not t.wait(10000):
-                    QMessageBox.information(self, '終了待機', '処理の終了を待っています。少し待ってからもう一度閉じてください。')
+                    self.show_message(QMessageBox.Icon.Information, '終了待機', '処理の終了を待っています。少し待ってからもう一度閉じてください。')
                     event.ignore()
                     return
         self.player.stop()
